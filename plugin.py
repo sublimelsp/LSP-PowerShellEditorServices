@@ -1,16 +1,12 @@
 from __future__ import annotations
 
-import contextlib
 import json
 import os
 import shutil
 import sublime
 import time
-from io import BytesIO
 from pathlib import Path
 from typing import Any, cast, final
-from urllib.request import Request as HttpRequest, urlopen
-from zipfile import ZipFile
 
 from LSP.plugin import (
     LocationPicker,
@@ -22,22 +18,41 @@ from LSP.plugin import (
     notification_handler,
 )
 from LSP.protocol import LSPAny, Location
+from lsp_utils import (
+    InstallDirectory,
+    download_and_extract_github_asset,
+    fetch_latest_github_release_tag,
+)
+
+REPOSITORY = "PowerShell/PowerShellEditorServices"
+ASSET = "PowerShellEditorServices.zip"
+# What previous releases extracted directly into the package storage.
+LEGACY_DIRECTORIES = ("PowerShellEditorServices", "PSReadLine", "PSScriptAnalyzer", "docs")
+LEGACY_FILES = ("LICENSE", "NOTICE.txt", "README.md", "SECURITY.md")
 
 
 @final
 class PowerShellEditorServices(LspPlugin):
-    server_version: str = ""
-    """
-    The language server version to use.
-    """
-
     # ---- public API methods ----
 
     @classmethod
     def on_pre_start_async(cls, context: OnPreStartContext) -> None:
         configuration = context.configuration
-        if cls.needs_update_or_installation(str(configuration.root_settings.get("version", "latest"))):
-            cls.install_or_update()
+        requested_version = str(configuration.root_settings.get("version", "latest"))
+        server_version = cls.resolve_server_version(requested_version)
+        storage_path = cls.plugin_storage_path
+        install_dir = InstallDirectory(
+            storage_path,
+            "server",
+            server_version,
+            legacy_dirs=[storage_path / name for name in LEGACY_DIRECTORIES],
+        )
+        server_dir = install_dir.install(
+            lambda path: download_and_extract_github_asset(
+                REPOSITORY, f"v{server_version}", ASSET, path
+            )
+        )
+        cls.remove_legacy_files()
 
         # find powershell executable
         powershell = configuration.settings.get("powershell_exe")
@@ -57,9 +72,9 @@ class PowerShellEditorServices(LspPlugin):
             "-NoLogo",
             "-NoProfile",
             "-File",
-            str(cls.start_script()),
+            str(server_dir / "PowerShellEditorServices" / "Start-EditorServices.ps1"),
             "-BundledModulesPath",
-            str(cls.plugin_storage_path),
+            str(server_dir),
             "-HostName",
             "SublimeText",
             "-HostProfileId",
@@ -76,45 +91,23 @@ class PowerShellEditorServices(LspPlugin):
         ]
 
     @classmethod
-    def needs_update_or_installation(cls, version: str) -> bool:
-        is_upgrade = cls.start_script().is_file()
-        if is_upgrade:
-            next_update_check, server_version = cls.load_metadata()
-        else:
-            next_update_check, server_version = 0, ""
-
-        cls.server_version = version
-        if cls.server_version[0] == "v":
-            cls.server_version = cls.server_version[1:]
-
-        if cls.server_version == "latest":
-            if int(time.time()) >= next_update_check:
-                try:
-                    available_version = cls.available_version()
-                    if available_version != server_version:
-                        cls.server_version = available_version
-                        return True
-                except Exception:
-                    cls.save_metadata(False, server_version)
-
-            return False
-
-        return cls.server_version != server_version
-
-    @classmethod
-    def install_or_update(cls) -> None:
-        cls.remove_server_path()
-        os.makedirs(cls.plugin_storage_path.parent, exist_ok=True)
-
+    def resolve_server_version(cls, requested_version: str) -> str:
+        """Return the server version to use, checking for a new release at most once a week."""
+        version = strip_v(requested_version)
+        if version != "latest":
+            return version
+        next_update_check, latest_version = cls.load_metadata()
+        if latest_version and int(time.time()) < next_update_check:
+            return latest_version
         try:
-            with contextlib.closing(urlopen(cls.download_url())) as response:
-                with ZipFile(BytesIO(response.read())) as arc:
-                    arc.extractall(cls.plugin_storage_path)
+            latest_version = strip_v(fetch_latest_github_release_tag(REPOSITORY))
         except Exception:
-            cls.remove_server_path()
-            raise
-
-        cls.save_metadata(True, cls.server_version)
+            if not latest_version:
+                raise
+            cls.save_metadata(False, latest_version)
+            return latest_version
+        cls.save_metadata(True, latest_version)
+        return latest_version
 
     @command_handler("editor.action.showReferences")
     def on_show_references(self, arguments: list[LSPAny] | None) -> Promise[None]:
@@ -133,16 +126,6 @@ class PowerShellEditorServices(LspPlugin):
         pass
 
     # ---- internal methods -----
-
-    @classmethod
-    def available_version(cls) -> str:
-        # response url ends with latest available version number
-        request = HttpRequest(url=f"{cls.repo_url()}/releases/latest", method="HEAD")
-        with contextlib.closing(urlopen(request)) as response:
-            available_version = response.url.rstrip("/").rsplit("/", 1)[1]
-        if available_version[0] == "v":
-            available_version = available_version[1:]
-        return available_version
 
     @classmethod
     def cleanup(cls):
@@ -167,18 +150,13 @@ class PowerShellEditorServices(LspPlugin):
         shutil.rmtree(server_path, ignore_errors=True)
 
     @classmethod
-    def repo_url(cls) -> str:
-        return "https://github.com/PowerShell/PowerShellEditorServices"
-
-    @classmethod
-    def download_url(cls) -> str:
-        return (
-            f"{cls.repo_url()}/releases/download/v{cls.server_version}/PowerShellEditorServices.zip"
-        )
-
-    @classmethod
-    def start_script(cls) -> Path:
-        return cls.plugin_storage_path / "PowerShellEditorServices" / "Start-EditorServices.ps1"
+    def remove_legacy_files(cls) -> None:
+        """Remove the files that previous releases extracted directly into the package storage."""
+        for name in LEGACY_FILES:
+            try:
+                (cls.plugin_storage_path / name).unlink()
+            except OSError:
+                pass  # Already removed.
 
     @classmethod
     def log_path(cls) -> Path:
@@ -204,6 +182,7 @@ class PowerShellEditorServices(LspPlugin):
     @classmethod
     def save_metadata(cls, success: bool, version: str) -> None:
         next_run_delay = (7 * 24 * 60 * 60) if success else (6 * 60 * 60)
+        os.makedirs(cls.plugin_storage_path, exist_ok=True)
         with open(cls.metadata_file(), "w") as fobj:
             json.dump(
                 {
@@ -247,6 +226,10 @@ class PowerShellEditorServices(LspPlugin):
                 + rule_id
             },
         )
+
+
+def strip_v(version: str) -> str:
+    return version[1:] if version.startswith("v") else version
 
 
 def plugin_loaded():
